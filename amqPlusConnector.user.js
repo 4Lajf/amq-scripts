@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Plus Connector
 // @namespace    http://tampermonkey.net/
-// @version      2.0.7
+// @version      2.0.8
 // @description  Connect AMQ to AMQ+ quiz configurations for seamless quiz playing
 // @author       AMQ+
 // @match        https://animemusicquiz.com/*
@@ -466,6 +466,86 @@ function sendGlobalChatMessage(message) {
 }
 
 /**
+ * Sort a failed AMQ+ request into what the player can do about it.
+ *
+ * Players kept making new tokens for failures no token can fix, because every
+ * failure read "check your connection". The kinds:
+ * - "unreachable": the request never got an answer (network error, aborted,
+ *   status 0). Usually something in the browser stopped it.
+ * - "timeout": the server took too long (our timeout, or a gateway's 408/504/522/524).
+ * - "blocked": a non-AMQ+ 403/429 page, e.g. Cloudflare challenging a VPN.
+ * - "rejected": the server said the token is not valid (401).
+ * - "server": the server answered with an error.
+ *
+ * @param {Object} failure
+ * @param {string} [failure.kind] - "unreachable" | "timeout" | "http"
+ * @param {number} [failure.status] - HTTP status when kind is "http"
+ * @param {string|null} [failure.serverMessage] - `error` from an AMQ+ JSON body
+ * @returns {{ kind: string, title: string, message: string }}
+ */
+function describeAmqPlusRequestFailure({ kind, status = 0, serverMessage = null } = {}) {
+  const noNewToken = "Making a new token will not fix this.";
+  if (kind === "http" && status === 0) kind = "unreachable";
+  if (kind === "http" && [408, 504, 522, 524].includes(status)) kind = "timeout";
+  if (kind === "http" && status === 401) {
+    return {
+      kind: "rejected",
+      title: "Training: Token Rejected",
+      message: serverMessage ||
+        "AMQ+ did not accept your token. Generate a new one at amqplus.moe/training and paste it into the AMQ+ config."
+    };
+  }
+  if (kind === "http" && (status === 403 || status === 429) && !serverMessage) {
+    return {
+      kind: "blocked",
+      title: "Training: Request Blocked",
+      message: `amqplus.moe's protection refused this request (HTTP ${status}). This usually comes from a VPN or proxy, ` +
+        `for example Opera's built-in VPN. Turn it off for amqplus.moe and try again. ${noNewToken}`
+    };
+  }
+  if (kind === "unreachable") {
+    return {
+      kind,
+      title: "Training: Server Unreachable",
+      message: "Your browser could not reach amqplus.moe. Open amqplus.moe in a new tab: if it loads, something in this " +
+        "browser is stopping the script's requests. Allow amqplus.moe in your ad or tracker blocker (Opera: the built-in " +
+        `ad blocker), turn off any VPN, and check that your userscript manager is allowed to connect to amqplus.moe. ${noNewToken}`
+    };
+  }
+  if (kind === "timeout") {
+    return {
+      kind,
+      title: "Training: Server Timed Out",
+      message: `amqplus.moe did not answer in time${status ? ` (HTTP ${status})` : ""}. The server is busy; wait a minute and ` +
+        `try again. ${noNewToken}`
+    };
+  }
+  return {
+    kind: "server",
+    title: "Training: Server Error",
+    message: (serverMessage ? `${serverMessage.replace(/[.!?]?$/, ".")} ` : `amqplus.moe returned an error (HTTP ${status}). `) +
+      `Wait a minute and try again. If it keeps happening, post this message in the AMQ+ Discord. ${noNewToken}`
+  };
+}
+
+/**
+ * Read `error` (or `message`) from an AMQ+ JSON body, or null for a non-JSON page.
+ * @param {string} responseText
+ * @returns {string|null}
+ */
+function readAmqPlusErrorMessage(responseText) {
+  try {
+    const body = JSON.parse(responseText);
+    return body?.error || body?.message || body?.userMessage || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/** Time limit for ordinary connector requests (validation, stats, lists). */
+const API_REQUEST_TIMEOUT_MS = 45000;
+
+/**
  * Helper to make API requests with consistent error handling
  * @param {Object} config - Request configuration
  * @param {string} config.url - API endpoint URL
@@ -508,26 +588,37 @@ function makeApiRequest({ url, method = 'GET', data = null, onSuccess = null, on
             reject(new Error(error));
           }
         } else {
-          // Handle HTTP errors
-          let errorMsg = "Unknown error";
-          try {
-            const errorData = JSON.parse(response.responseText);
-            errorMsg = errorData.error || errorData.message || errorData.userMessage || `HTTP ${response.status}`;
-          } catch (e) {
-            errorMsg = `HTTP ${response.status}: ${response.statusText || 'Request failed'}`;
-          }
-          console.error(`[AMQ+] ${errorPrefix}:`, errorMsg);
-          if (onError) onError(errorMsg, null);
-          reject(new Error(errorMsg));
+          const serverMessage = readAmqPlusErrorMessage(response.responseText);
+          // A 4xx with an AMQ+ message (quiz not found, bad request...) is already
+          // the answer; only bare pages and 401/5xx need explaining.
+          const isPlainClientError = serverMessage && response.status >= 400 && response.status < 500 && response.status !== 401;
+          fail(
+            isPlainClientError
+              ? { kind: "client", title: errorPrefix, message: serverMessage }
+              : describeAmqPlusRequestFailure({ kind: "http", status: response.status, serverMessage }),
+            `HTTP ${response.status}`
+          );
         }
       },
+      // Without these a request the browser silently drops left the panel on
+      // "Validating token..." forever with nothing to report.
+      timeout: API_REQUEST_TIMEOUT_MS,
+      ontimeout: function () {
+        fail(describeAmqPlusRequestFailure({ kind: "timeout" }), "timeout");
+      },
+      onabort: function () {
+        fail(describeAmqPlusRequestFailure({ kind: "unreachable" }), "aborted");
+      },
       onerror: function (error) {
-        const errorMsg = "Connection error. Please check your network.";
-        console.error(`[AMQ+] ${errorPrefix}:`, error);
-        if (onError) onError(errorMsg, null);
-        reject(new Error(errorMsg));
+        fail(describeAmqPlusRequestFailure({ kind: "unreachable" }), error);
       }
     };
+
+    function fail(failure, detail) {
+      console.error(`[AMQ+] ${errorPrefix} failed (${failure.kind}):`, detail, failure.message);
+      if (onError) onError(failure.message, null, failure);
+      reject(new Error(failure.message));
+    }
 
     GM_xmlhttpRequest(requestConfig);
   });
@@ -1596,7 +1687,12 @@ function createTrainingModalHTML() {
                     </div>
 
                     <div class="amqplus-session-field">
-                      <div class="amqplus-session-label"></div>
+                      <div class="amqplus-session-label">
+                        <span>Start:</span>
+                        <button type="button" id="trainingStartInfoBtn" class="amqplus-info-btn" title="Start Training or Catch Up?" aria-expanded="false" aria-controls="trainingStartInfoPanel">
+                          <i class="fa fa-info-circle"></i>
+                        </button>
+                      </div>
                       <button id="trainingStartBtn" type="button" class="amqplus-session-btn amqplus-session-btn-primary">
                         <i class="fa fa-play"></i> Start Training
                       </button>
@@ -1648,7 +1744,17 @@ function createTrainingModalHTML() {
                     </dl>
                   </div>
                   <div id="trainingCatchUpInfoPanel" class="amqplus-info-panel">
-                    Fills the session with due songs only. No new songs or extra practice. For clearing a backlog without introducing more songs.
+                    Fills the session with due songs only. No new songs or extra practice. Use it when more songs are due than your daily goal, or the quiz page's Review Forecast shows busy days ahead: every new song comes back for reviews over the next days, so adding new ones then makes the due pile grow.
+                  </div>
+                  <div id="trainingStartInfoPanel" class="amqplus-info-panel">
+                    <dl style="margin: 0;">
+                      <dt>Start Training</dt>
+                      <dd>Due songs first, then new songs (up to the quiz's daily new-song limit, fewer when a lot is due), then extra practice if there is room.</dd>
+                      <dt>Catch Up</dt>
+                      <dd>Due songs only, nothing new.</dd>
+                      <dt>Which one?</dt>
+                      <dd>Add new songs while the coming days stay under your daily review goal; when they don't, Catch Up until they do. A big quiz does not need to be learned fast: a steady 10-20 new songs a day is plenty. The quiz page on AMQ+ shows how many new songs fit today, and "Keep due songs near my goal" in its Training Settings can hold new songs back for you.</dd>
+                    </dl>
                   </div>
                 </div>
               </div>
@@ -8498,8 +8604,8 @@ function attachTrainingModalHandlers() {
     const panel = $(panelId);
     const opening = !panel.is(":visible");
 
-    $("#trainingMixInfoPanel, #trainingCatchUpInfoPanel").slideUp(150);
-    $("#trainingMixInfoBtn, #trainingCatchUpInfoBtn").removeClass("is-open").attr("aria-expanded", "false");
+    $("#trainingMixInfoPanel, #trainingCatchUpInfoPanel, #trainingStartInfoPanel").slideUp(150);
+    $("#trainingMixInfoBtn, #trainingCatchUpInfoBtn, #trainingStartInfoBtn").removeClass("is-open").attr("aria-expanded", "false");
 
     if (opening) {
       panel.slideDown(150);
@@ -8517,6 +8623,12 @@ function attachTrainingModalHandlers() {
     e.preventDefault();
     e.stopPropagation();
     toggleInfoPanel("#trainingCatchUpInfoBtn", "#trainingCatchUpInfoPanel");
+  });
+
+  $("#trainingStartInfoBtn").off("click").on("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    toggleInfoPanel("#trainingStartInfoBtn", "#trainingStartInfoPanel");
   });
 
   // In Auto the percentages still show, so you can read what Manual would do,
@@ -9583,7 +9695,11 @@ function startTrainingSession(quizId, sessionLength, settingsConfig) {
   // Only give up after this many consecutive failures.
   const POLL_MAX_CONSECUTIVE_FAILURES = 5;
 
-  function pollSessionJob(jobId, startedAt, consecutiveFailures = 0) {
+  function failSessionStartWith(failure, stage) {
+    failSessionStart(`${failure.message}${stage ? `\nFailed ${stage}.` : ""}`, failure.title);
+  }
+
+  function pollSessionJob(jobId, startedAt, consecutiveFailures = 0, failureLog = []) {
     if (Date.now() - startedAt > POLL_TIMEOUT_MS) {
       failSessionStart(
         "Building this training session took too long. Try a shorter session or a smaller quiz.",
@@ -9594,21 +9710,26 @@ function startTrainingSession(quizId, sessionLength, settingsConfig) {
 
     // Retry a transient poll failure rather than killing a session that is
     // still being built. Backs off so a real outage does not spin at 2s.
-    const retryAfterFailure = (reason) => {
+    // `failure` is a describeAmqPlusRequestFailure input; the final message is
+    // chosen from what the failed checks actually got, so "server busy" no
+    // longer reads as "check your connection".
+    const retryAfterFailure = (failure) => {
       const failures = consecutiveFailures + 1;
+      const log = [...failureLog, failure];
 
       if (failures >= POLL_MAX_CONSECUTIVE_FAILURES) {
-        failSessionStart(
-          "Could not reach the AMQ+ server while waiting for the session. Please check your connection and try again.",
-          "Training: Connection Error"
+        console.error("[AMQ+ Training] Session status checks failed:", log);
+        failSessionStartWith(
+          describeAmqPlusRequestFailure(summarizeSessionPollFailures(log)),
+          "after the server accepted the session, while it was being built"
         );
         return;
       }
 
       const delay = POLL_INTERVAL_MS * Math.pow(2, failures - 1);
-      console.warn(`[AMQ+ Training] Poll failed (${reason}), retry ${failures}/${POLL_MAX_CONSECUTIVE_FAILURES} in ${delay}ms`);
+      console.warn(`[AMQ+ Training] Poll failed (${failure.kind}${failure.status ? ` HTTP ${failure.status}` : ""}), retry ${failures}/${POLL_MAX_CONSECUTIVE_FAILURES} in ${delay}ms`);
       showTrainingStatus("Lost contact with the server, retrying…", "info");
-      setTimeout(() => pollSessionJob(jobId, startedAt, failures), delay);
+      setTimeout(() => pollSessionJob(jobId, startedAt, failures, log), delay);
     };
 
     GM_xmlhttpRequest({
@@ -9627,7 +9748,7 @@ function startTrainingSession(quizId, sessionLength, settingsConfig) {
           data = JSON.parse(pollResponse.responseText);
         } catch (e) {
           // A proxy error page rather than our JSON — treat as transient.
-          retryAfterFailure(`unparseable HTTP ${pollResponse.status}`);
+          retryAfterFailure({ kind: "http", status: pollResponse.status });
           return;
         }
 
@@ -9645,17 +9766,25 @@ function startTrainingSession(quizId, sessionLength, settingsConfig) {
 
         // 5xx is the server having a bad moment; the job may still be fine.
         if (pollResponse.status >= 500 && data.status !== "error") {
-          retryAfterFailure(`HTTP ${pollResponse.status}`);
+          retryAfterFailure({ kind: "http", status: pollResponse.status, serverMessage: data.error || null });
+          return;
+        }
+
+        if (pollResponse.status === 401) {
+          failSessionStartWith(describeAmqPlusRequestFailure({ kind: "http", status: 401, serverMessage: data.error || null }));
           return;
         }
 
         failSessionStart(data.error || `Job failed (HTTP ${pollResponse.status})`, "Session Failed to Start");
       },
       ontimeout: function () {
-        retryAfterFailure("timeout");
+        retryAfterFailure({ kind: "timeout" });
+      },
+      onabort: function () {
+        retryAfterFailure({ kind: "unreachable" });
       },
       onerror: function () {
-        retryAfterFailure("network error");
+        retryAfterFailure({ kind: "unreachable" });
       }
     });
   }
@@ -9674,13 +9803,7 @@ function startTrainingSession(quizId, sessionLength, settingsConfig) {
       try {
         data = JSON.parse(response.responseText);
       } catch (e) {
-        const isTimeout = response.status === 524 || response.status === 504 || response.status === 408;
-        failSessionStart(
-          isTimeout
-            ? "The AMQ+ server timed out accepting this session. Please try again."
-            : `The AMQ+ server returned an error (HTTP ${response.status}).`,
-          isTimeout ? "Training: Server Timed Out" : "Session Failed to Start"
-        );
+        failSessionStartWith(describeAmqPlusRequestFailure({ kind: "http", status: response.status }));
         return;
       }
 
@@ -9703,21 +9826,40 @@ function startTrainingSession(quizId, sessionLength, settingsConfig) {
         return;
       }
 
+      if (response.status === 401 || response.status >= 500) {
+        failSessionStartWith(describeAmqPlusRequestFailure({ kind: "http", status: response.status, serverMessage: data.error || null }));
+        return;
+      }
+
       failSessionStart(data.error || `Unexpected response (HTTP ${response.status})`, "Session Failed to Start");
     },
     ontimeout: function () {
-      failSessionStart(
-        "The AMQ+ server did not accept the session request in time. Please try again.",
-        "Training: Request Timed Out"
-      );
+      failSessionStartWith(describeAmqPlusRequestFailure({ kind: "timeout" }), "while starting the session");
+    },
+    onabort: function () {
+      failSessionStartWith(describeAmqPlusRequestFailure({ kind: "unreachable" }), "while starting the session");
     },
     onerror: function () {
-      failSessionStart(
-        "Could not reach the AMQ+ server. Please check your internet connection and try again.",
-        "Training: Connection Error"
-      );
+      failSessionStartWith(describeAmqPlusRequestFailure({ kind: "unreachable" }), "while starting the session");
     }
   });
+}
+
+/**
+ * Pick the failure to report after several session status checks failed in a row.
+ *
+ * Any HTTP answer means the server was reachable, so it wins over a network
+ * error; a timeout wins over a network error for the same reason. Among HTTP
+ * answers, the latest one is reported.
+ *
+ * @param {Array<{kind: string, status?: number, serverMessage?: string|null}>} failures
+ * @returns {{kind: string, status?: number, serverMessage?: string|null}}
+ */
+function summarizeSessionPollFailures(failures) {
+  const lastHttp = [...failures].reverse().find((f) => f.kind === "http");
+  if (lastHttp) return lastHttp;
+  if (failures.some((f) => f.kind === "timeout")) return { kind: "timeout" };
+  return { kind: "unreachable" };
 }
 
 let trainingCompletionRequested = false;
