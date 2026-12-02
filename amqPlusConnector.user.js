@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMQ Plus Connector
 // @namespace    http://tampermonkey.net/
-// @version      2.0.8
+// @version      2.0.9
 // @description  Connect AMQ to AMQ+ quiz configurations for seamless quiz playing
 // @author       AMQ+
 // @match        https://animemusicquiz.com/*
@@ -1605,7 +1605,16 @@ function createTrainingModalHTML() {
                   </div>
                 </div>
 
-                <div style="text-align: center; margin-bottom: 15px; color: rgba(255,255,255,0.5); font-size: 12px;">— OR —</div>
+                <div style="text-align: center; margin-bottom: 12px; color: rgba(255,255,255,0.5); font-size: 12px;">— OR —</div>
+
+                <div style="margin-bottom: 8px; display: flex; align-items: baseline; justify-content: space-between; gap: 8px;">
+                  <span style="color: rgba(255,255,255,0.9); font-size: 13px; font-weight: bold;">
+                    <i class="fa fa-list"></i> Your AMQ+ Quizzes
+                  </span>
+                  <span style="color: rgba(255,255,255,0.5); font-size: 11px;">
+                    Quizzes saved on amqplus.moe
+                  </span>
+                </div>
 
                 <div id="trainingQuizList" style="max-height: 400px; overflow-y: auto;"></div>
 
